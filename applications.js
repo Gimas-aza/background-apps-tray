@@ -160,13 +160,27 @@ export function resolvePins(entries, pins) {
     return [...new Set(pins.map(pin => resolveAppKey(entries, pin)))];
 }
 
-export function applyPinnedIconSettings(entries, pins, savedIcons, monochrome) {
+export function mergeAppOrder(saved, visible) {
+    const visibleKeys = new Set(visible);
+    const reordered = visible.values();
+    // Keep the slots of apps that are currently absent.
+    return [...saved.map(key => visibleKeys.has(key) ? reordered.next().value : key),
+        ...reordered];
+}
+
+function resolveIconKeys(entries, savedIcons) {
     const iconKeys = new Map();
     for (const key of Object.keys(savedIcons)) {
         const appKey = resolveAppKey(entries, key);
         if (appKey === key || !iconKeys.has(appKey))
             iconKeys.set(appKey, key);
     }
+    return iconKeys;
+}
+
+export function applyPinnedIconSettings(entries, pins, savedIcons, monochrome, savedVariants = {}) {
+    const iconKeys = resolveIconKeys(entries, savedIcons);
+    const variantKeys = resolveIconKeys(entries, savedVariants);
 
     const apps = [];
     for (const pin of pins) {
@@ -174,12 +188,15 @@ export function applyPinnedIconSettings(entries, pins, savedIcons, monochrome) {
         if (!entry)
             continue;
 
-        const key = iconKeys.get(pin) ?? pin;
-        const [, path = '', selected = false] = savedIcons[key] ?? [];
-        entry.iconPath = GLib.path_is_absolute(path) && GLib.file_test(path, GLib.FileTest.IS_REGULAR)
-            ? path : '';
+        const iconKey = iconKeys.get(pin);
+        const variantKey = variantKeys.get(pin);
+        const [, path = '', selected = false] = savedIcons[iconKey] ?? [];
+        const [, variants] = savedVariants[variantKey] ?? [];
+        const state = entry.indicators?.[0]?.indicator.iconState ?? '';
+        entry.iconPath = [variants?.[state], path].find(file =>
+            file && GLib.path_is_absolute(file) && GLib.file_test(file, GLib.FileTest.IS_REGULAR)) ?? '';
         entry.monochromeIcon = monochrome || selected;
-        apps.push([key, entry.name]);
+        apps.push([variantKey ?? iconKey ?? pin, entry.name, state]);
     }
     return apps;
 }

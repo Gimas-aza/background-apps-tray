@@ -1,9 +1,21 @@
+#panel .panel-button.background-apps-tray-panel-pin .system-status-icon {
+  padding: 0;
+  margin: 0;
+}
+
 .background-apps-tray-scroll {
   max-height: 340px;
 }
 
 .background-apps-tray-row {
   spacing: 6px;
+}
+
+.background-apps-tray-drag-row {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
 }
 
 .background-apps-tray-detail-header,

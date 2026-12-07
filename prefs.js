@@ -7,7 +7,10 @@ import Gtk from 'gi://Gtk?version=4.0';
 
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
-import {APP_ICONS_KEY, APP_ICONS_TYPE, MONOCHROME_KEY, TRAY_APPS_PATH, TRAY_APPS_XML} from './trayIconSettings.js';
+import {
+    APP_ICONS_KEY, APP_ICONS_TYPE, APP_ICON_VARIANTS_KEY, APP_ICON_VARIANTS_TYPE, MONOCHROME_KEY,
+    TRAY_APPS_PATH, TRAY_APPS_XML,
+} from './trayIconSettings.js';
 
 const TrayAppsProxy = Gio.DBusProxy.makeProxyWrapper(TRAY_APPS_XML);
 
@@ -23,6 +26,21 @@ function saveAppIcon(settings, key, name, changes) {
     else
         delete icons[key];
     settings.set_value(APP_ICONS_KEY, new GLib.Variant(APP_ICONS_TYPE, icons));
+}
+
+function saveVariantIcon(settings, key, name, state, path) {
+    const icons = settings.get_value(APP_ICON_VARIANTS_KEY).deep_unpack();
+    const [, variants = {}] = icons[key] ?? [];
+    if (path)
+        variants[state] = path;
+    else
+        delete variants[state];
+
+    if (Object.keys(variants).length)
+        icons[key] = [name, variants];
+    else
+        delete icons[key];
+    settings.set_value(APP_ICON_VARIANTS_KEY, new GLib.Variant(APP_ICON_VARIANTS_TYPE, icons));
 }
 
 export default class BackgroundAppsTrayPreferences extends ExtensionPreferences {
@@ -46,12 +64,18 @@ export default class BackgroundAppsTrayPreferences extends ExtensionPreferences 
 
         const rows = new Map();
         let currentApps = [];
+        let currentStates = {};
         const sync = () => {
             const icons = settings.get_value(APP_ICONS_KEY).deep_unpack();
+            const variants = settings.get_value(APP_ICON_VARIANTS_KEY).deep_unpack();
             const available = new Map(Object.entries(icons).map(([key, [name]]) => [key, name]));
+            for (const [key, [name]] of Object.entries(variants))
+                available.set(key, name);
             for (const [key, name] of currentApps)
                 available.set(key, name);
-            apps.description = available.size ? '' : t('Pin an application to the top bar to customize its icon.');
+            apps.description = available.size
+                ? t('Let the application show the tray icon you want to replace, then choose a picture for that state.')
+                : t('Pin an application to the top bar to customize its icon.');
 
             for (const [key, {row}] of rows) {
                 if (!available.has(key)) {
@@ -66,16 +90,19 @@ export default class BackgroundAppsTrayPreferences extends ExtensionPreferences 
                     rows.set(key, controls);
                     apps.add(controls.row);
                 }
-                const {row, monochrome, reset} = rows.get(key);
+                const controls = rows.get(key);
+                const {row, fallback, monochrome, reset} = controls;
                 const [, path = '', selected = false] = icons[key] ?? [];
                 row.title = name;
-                row.subtitle = path ? GLib.path_get_basename(path) : '';
+                fallback.subtitle = path ? GLib.path_get_basename(path) : '';
                 monochrome.active = selected;
                 reset.sensitive = !!path;
+                this._syncVariants(controls, currentStates[key] ?? '', variants[key]?.[1] ?? {});
             }
         };
 
-        const settingsId = settings.connect(`changed::${APP_ICONS_KEY}`, sync);
+        const settingsIds = [APP_ICONS_KEY, APP_ICON_VARIANTS_KEY]
+            .map(key => settings.connect(`changed::${key}`, sync));
         const cancellable = new Gio.Cancellable();
         let proxyId = 0;
         const proxy = new TrayAppsProxy(Gio.DBus.session, 'org.gnome.Shell', TRAY_APPS_PATH, (object, error) => {
@@ -83,6 +110,7 @@ export default class BackgroundAppsTrayPreferences extends ExtensionPreferences 
                 return;
             const syncCurrentApps = () => {
                 currentApps = object.Applications ?? [];
+                currentStates = object.IconStates ?? {};
                 sync();
             };
             proxyId = object.connect('g-properties-changed', syncCurrentApps);
@@ -92,7 +120,8 @@ export default class BackgroundAppsTrayPreferences extends ExtensionPreferences 
             cancellable.cancel();
             if (proxyId)
                 proxy.disconnect(proxyId);
-            settings.disconnect(settingsId);
+            for (const id of settingsIds)
+                settings.disconnect(id);
             return false;
         });
         sync();
@@ -100,20 +129,64 @@ export default class BackgroundAppsTrayPreferences extends ExtensionPreferences 
 
     _createAppRow(window, settings, key) {
         const t = this.gettext.bind(this);
-        const row = new Adw.ActionRow({use_markup: false, title_lines: 1, subtitle_lines: 1});
+        const row = new Adw.ExpanderRow({use_markup: false});
+        const fallback = new Adw.ActionRow({title: t('Fallback Icon'), use_markup: false});
         const save = changes => saveAppIcon(settings, key, row.title, changes);
         const monochrome = new Gtk.CheckButton({label: t('Monochrome'), valign: Gtk.Align.CENTER});
         monochrome.connect('toggled', () => save({monochrome: monochrome.active}));
         const choose = new Gtk.Button({label: t('Choose Icon…'), valign: Gtk.Align.CENTER});
         choose.connect('clicked', () => this._chooseIcon(window, path => save({path})));
-        const resetLabel = t('Restore Default Icon');
-        const reset = new Gtk.Button({icon_name: 'edit-undo-symbolic', tooltip_text: resetLabel,
-            valign: Gtk.Align.CENTER});
-        reset.update_property([Gtk.AccessibleProperty.LABEL], [resetLabel]);
-        reset.connect('clicked', () => save({path: ''}));
+        const reset = this._resetButton(t('Restore Default Icon'), () => save({path: ''}));
         for (const control of [monochrome, choose, reset])
-            row.add_suffix(control);
-        return {row, monochrome, reset};
+            fallback.add_suffix(control);
+        row.add_row(fallback);
+
+        const current = new Adw.ActionRow({title: t('Current Tray Icon'), use_markup: false});
+        const replace = new Gtk.Button({label: t('Replace Current Icon…'), valign: Gtk.Align.CENTER});
+        current.add_suffix(replace);
+        row.add_row(current);
+
+        const saveVariant = (state, path) => saveVariantIcon(settings, key, row.title, state, path);
+        const controls = {row, fallback, monochrome, reset, current, replace, saveVariant, state: '', rows: new Map()};
+        replace.connect('clicked', () => {
+            const state = controls.state;
+            if (state)
+                this._chooseIcon(window, path => saveVariant(state, path));
+        });
+        return controls;
+    }
+
+    _syncVariants(controls, state, variants) {
+        const t = this.gettext.bind(this);
+        controls.state = state;
+        controls.replace.sensitive = !!state;
+        controls.current.subtitle = state ? '' : t('Requires a live AppIndicator tray icon');
+
+        for (const [id, row] of controls.rows) {
+            if (!Object.hasOwn(variants, id)) {
+                controls.row.remove(row);
+                controls.rows.delete(id);
+            }
+        }
+
+        for (const [id, path] of Object.entries(variants)) {
+            if (!controls.rows.has(id)) {
+                const row = new Adw.ActionRow({use_markup: false, title_lines: 1});
+                row.add_suffix(this._resetButton(t('Remove Replacement'), () => controls.saveVariant(id, '')));
+                controls.row.add_row(row);
+                controls.rows.set(id, row);
+            }
+            const row = controls.rows.get(id);
+            row.title = GLib.path_get_basename(path);
+            row.subtitle = id === state ? t('Current state') : '';
+        }
+    }
+
+    _resetButton(label, onClicked) {
+        const button = new Gtk.Button({icon_name: 'edit-undo-symbolic', tooltip_text: label, valign: Gtk.Align.CENTER});
+        button.update_property([Gtk.AccessibleProperty.LABEL], [label]);
+        button.connect('clicked', onClicked);
+        return button;
     }
 
     _chooseIcon(window, onChosen) {

@@ -602,9 +602,11 @@ const MenuItemFactory = {
     createItem(client, dbusItem) {
         // first, decide whether it's a submenu or not
         let shellItem;
-        if (dbusItem.propertyGet('children-display') === 'submenu')
+        if (dbusItem.propertyGet('children-display') === 'submenu') {
             shellItem = new TraySubMenuItem('FIXME');
-        else if (dbusItem.propertyGet('type') === 'separator')
+            if (client.scrollInParent)
+                shellItem.menu.actor.enable_mouse_scrolling = false;
+        } else if (dbusItem.propertyGet('type') === 'separator')
             shellItem = new PopupMenu.PopupSeparatorMenuItem('');
         else
             shellItem = new PopupMenu.PopupMenuItem('FIXME');
@@ -877,7 +879,8 @@ export class Client extends Signals.EventEmitter {
 
     // this will attach the client to an already existing menu that will be used as the root menu.
     // it will also connect the client to be automatically destroyed when the menu dies.
-    attachToMenu(menu) {
+    attachToMenu(menu, {scrollInParent = false} = {}) {
+        this.scrollInParent = scrollInParent;
         this._rootMenu = menu;
         this._rootItem = this._client.getRoot();
         this._itemsBeingAdded = new Set();

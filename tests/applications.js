@@ -2,9 +2,10 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 
-import {applyPinnedIconSettings, collectApplications, resolvePins, sameTrayMenus, trayMenus} from '../applications.js';
+import {applyPinnedIconSettings, collectApplications, mergeAppOrder, resolvePins, sameTrayMenus, trayMenus} from '../applications.js';
 import {DesktopUnits, lookupDesktopApp, lookupUnitApp} from '../desktopUnits.js';
 import {canClose, closeApplication} from '../processActions.js';
+import {APP_ICON_VARIANTS_TYPE, pixmapIdentity, trayIconState} from '../trayIconSettings.js';
 import {wineTrayPrograms} from '../wineApps.js';
 
 function assert(condition, message) {
@@ -59,9 +60,14 @@ assert(entry.portalId === entry.flatpakId && entry.units[0] === unit, 'Keeps bot
 assert(canClose(entry) && trayMenus(entry)[0].path === '/MenuBar', 'Menu and quit available together');
 const pins = resolvePins(entries, ['sni:TelegramDesktop', 'desktop:org.telegram.desktop', 'sni:offline']);
 assert(pins.join() === [entry.key, 'sni:offline'].join(), 'Merge old pins and retain offline pins');
+assert(mergeAppOrder([], ['steam', 'chatgpt']).join() === 'steam,chatgpt',
+    'First drag saves the visible order');
+assert(mergeAppOrder(['chatgpt', 'offline', 'steam'], ['steam', 'new', 'chatgpt']).join() ===
+    'steam,offline,new,chatgpt', 'Reorder visible rows and keep the slot of an offline app');
 
 const iconPath = Gio.File.new_for_uri(import.meta.url).get_parent().get_parent()
     .resolve_relative_path('icons/tray-pin-symbolic.svg').get_path();
+const variantPath = Gio.File.new_for_path(iconPath).get_parent().get_child('tray-list-symbolic.svg').get_path();
 const otherTrayApp = {key: 'xembed:other', name: 'Other', aliases: [], inBackground: true};
 const unpinned = {key: 'xembed:unpinned', name: 'Unpinned', aliases: [], inBackground: true};
 const iconEntries = new Map([...entries, [otherTrayApp.key, otherTrayApp], [unpinned.key, unpinned]]);
@@ -74,6 +80,34 @@ const missingIcon = {...savedIcons, [entry.key]: ['Telegram', `${iconPath}.missi
 applyPinnedIconSettings(iconEntries, iconPins, missingIcon, true);
 assert(!entry.iconPath && entry.monochromeIcon && otherTrayApp.monochromeIcon && !unpinned.monochromeIcon,
     'Use the default icon if the file is missing and apply global monochrome to all pinned apps');
+
+const pixels = channel => new GLib.Variant('a(iiay)', [[1, 1, [255, channel, 0, 0]]]);
+const named = 'name:telegram';
+const normal = trayIconState(named, '', false);
+const unread = trayIconState(pixmapIdentity(pixels(1)), '', false);
+const overlay = trayIconState(named, 'name:overlay', false);
+const attention = trayIconState(named, '', true);
+const variantKey = 'sni:TelegramDesktop';
+const savedVariants = new GLib.Variant(APP_ICON_VARIANTS_TYPE, {
+    [variantKey]: ['Telegram', {[unread]: variantPath, [overlay]: iconPath, [attention]: `${iconPath}.missing`}],
+}).deep_unpack();
+assert(unread === trayIconState(pixmapIdentity(pixels(1)), '', false) &&
+    unread !== trayIconState(pixmapIdentity(pixels(2)), '', false), 'Pixmap states match exact image data');
+assert(new Set([normal, unread, overlay, attention]).size === 4 && !trayIconState('', '', false),
+    'Base, overlay and attention states are distinct');
+indicator.iconState = unread;
+const [[appKey, , currentState]] = applyPinnedIconSettings(iconEntries, iconPins, savedIcons, false, savedVariants);
+assert(appKey === variantKey && currentState === unread && entry.iconPath === variantPath && entry.monochromeIcon,
+    'Publish the original state and prefer its saved image over the fallback');
+indicator.iconState = normal;
+applyPinnedIconSettings(iconEntries, iconPins, savedIcons, false, savedVariants);
+assert(entry.iconPath === iconPath, 'Return to the fallback when the original state changes');
+indicator.iconState = overlay;
+applyPinnedIconSettings(iconEntries, iconPins, {}, false, savedVariants);
+assert(entry.iconPath === iconPath, 'Match an overlay variant without a fallback override');
+indicator.iconState = attention;
+applyPinnedIconSettings(iconEntries, iconPins, {}, false, savedVariants);
+assert(!entry.iconPath, 'Return to the original icon when the specific file is missing');
 
 const happUnit = 'app-gnome-Happ-21452.scope';
 const desktopUnits = new DesktopUnits(appSystem, new Gio.Cancellable(), () => {});

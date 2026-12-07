@@ -33,6 +33,7 @@ import * as PixmapsUtils from './pixmapsUtils.js';
 import * as PromiseUtils from './promiseUtils.js';
 import * as SettingsManager from './settingsManager.js';
 import {DBusProxy} from './dbusProxy.js';
+import {pixmapIdentity, trayIconState} from '../trayIconSettings.js';
 
 Gio._promisify(Gio.File.prototype, 'read_async');
 Gio._promisify(GdkPixbuf.Pixbuf, 'get_file_info_async');
@@ -443,6 +444,7 @@ export class AppIndicator extends Signals.EventEmitter {
         this._cancellable = new Gio.Cancellable();
         this._proxy = new AppIndicatorProxy(busName, object);
         this._invalidatedPixmapsIcons = new Set();
+        this._evictedPixmapIdentities = new Map();
 
         this._setupProxy().catch(logError);
         Util.connectSmart(this._proxy, 'g-properties-changed', this, this._onPropertiesChanged);
@@ -587,6 +589,7 @@ export class AppIndicator extends Signals.EventEmitter {
 
     async _nameOwnerChanged() {
         const cancellable = this._cancellable;
+        this._evictedPixmapIdentities.clear();
 
         if (!this.hasNameOwner) {
             this._checkIfReady();
@@ -674,6 +677,21 @@ export class AppIndicator extends Signals.EventEmitter {
         };
     }
 
+    get iconState() {
+        const attention = this.status === SNIStatus.NEEDS_ATTENTION;
+        return trayIconState(this._iconIdentity(attention ? SNIconType.ATTENTION : SNIconType.NORMAL),
+            this._iconIdentity(SNIconType.OVERLAY), attention);
+    }
+
+    _iconIdentity(iconType) {
+        const name = this._proxy[SNIconType.toPropertyName(iconType)];
+        const pixmap = this._proxy.get_cached_property(SNIconType.toPropertyName(iconType, {isPixbuf: true}));
+        const pixels = pixmap ? pixmapIdentity(pixmap) : this._evictedPixmapIdentities.get(iconType) ?? '';
+        if (name && pixels)
+            return JSON.stringify([name, pixels]);
+        return name ? `name:${name}` : pixels;
+    }
+
     get hasOverlayIcon() {
         const {name, pixmap} = this.overlayIcon;
 
@@ -741,8 +759,12 @@ export class AppIndicator extends Signals.EventEmitter {
         }
     }
 
-    _onPropertiesChanged(_proxy, changed, _invalidated) {
-        const props = Object.keys(changed.unpack());
+    _onPropertiesChanged(_proxy, changed, invalidated) {
+        for (const iconType of [SNIconType.NORMAL, SNIconType.ATTENTION, SNIconType.OVERLAY]) {
+            if (invalidated.includes(SNIconType.toPropertyName(iconType, {isPixbuf: true})))
+                this._evictedPixmapIdentities.delete(iconType);
+        }
+        const props = [...Object.keys(changed.unpack()), ...invalidated];
         const signalsToEmit = new Set();
         const checkIfReadyChanged = () => {
             if (checkIfReadyChanged.value === undefined)
@@ -833,10 +855,15 @@ export class AppIndicator extends Signals.EventEmitter {
         return pixmap;
     }
 
-    invalidatePixmapProperty(iconType) {
+    invalidatePixmapProperty(iconType, pixmap) {
+        const propertyName = SNIconType.toPropertyName(iconType, {isPixbuf: true});
+        if (!this._proxy.get_cached_property(propertyName)?.equal(pixmap))
+            return;
+
+        // Keep the identity after the renderer releases the D-Bus pixmap.
+        this._evictedPixmapIdentities.set(iconType, pixmapIdentity(pixmap));
         this._invalidatedPixmapsIcons.add(iconType);
-        this._proxy.set_cached_property(
-            SNIconType.toPropertyName(iconType, {isPixbuf: true}), null);
+        this._proxy.set_cached_property(propertyName, null);
     }
 
     _getActivationToken(timestamp) {
@@ -1539,7 +1566,7 @@ class AppIndicatorsIconActor extends St.Icon {
 
             if (pixmap && this.gicon) {
                 // The pixmap has been saved, we can free the variants memory
-                this._indicator.invalidatePixmapProperty(iconType);
+                this._indicator.invalidatePixmapProperty(iconType, pixmap);
             }
 
             return gicon;

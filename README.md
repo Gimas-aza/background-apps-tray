@@ -97,6 +97,8 @@ gnome-extensions prefs background-apps-tray@local
 
 Choose a custom image, restore the default icon, or make an individual icon monochrome. You can also make all pinned icons monochrome. These settings apply only to icons pinned by this extension; custom image files must remain at their original paths.
 
+For an AppIndicator app, expand its row in preferences and click **Replace Current Icon…** while the tray shows the icon you want to replace. Repeat for each variant. The fallback icon applies to variants without a replacement. The extension matches the icon name or exact pixel data, so a counter drawn into the icon can produce a different variant for each number.
+
 ## Which apps appear?
 
 The list includes apps reported by GNOME's background portal, active AppIndicator / KStatusNotifierItem icons, and XEmbed icons when X11 or XWayland is available. Pinned apps also appear while running.

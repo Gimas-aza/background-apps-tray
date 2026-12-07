@@ -71,8 +71,29 @@ msgstr "Сделать все закреплённые значки монохр
 msgid "Pinned Applications"
 msgstr "Закреплённые приложения"
 
+msgid "Let the application show the tray icon you want to replace, then choose a picture for that state."
+msgstr "Дождитесь нужного значка приложения в трее и выберите картинку для этого состояния."
+
 msgid "Pin an application to the top bar to customize its icon."
 msgstr "Закрепите приложение на верхней панели, чтобы настроить его значок."
+
+msgid "Fallback Icon"
+msgstr "Значок для остальных состояний"
+
+msgid "Current Tray Icon"
+msgstr "Текущий значок трея"
+
+msgid "Replace Current Icon…"
+msgstr "Заменить текущий значок…"
+
+msgid "Requires a live AppIndicator tray icon"
+msgstr "Нужен активный значок AppIndicator"
+
+msgid "Remove Replacement"
+msgstr "Удалить замену"
+
+msgid "Current state"
+msgstr "Текущее состояние"
 
 msgid "Monochrome"
 msgstr "Монохромный"

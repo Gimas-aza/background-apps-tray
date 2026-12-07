@@ -6,17 +6,21 @@ import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import {applyPinnedIconSettings, collectApplications, resolvePins} from './applications.js';
+import {applyPinnedIconSettings, collectApplications, mergeAppOrder, resolvePins} from './applications.js';
 import {DesktopUnits} from './desktopUnits.js';
 import {BackgroundMenu, clearLegacyMenu, PanelPins} from './menuView.js';
 import {canClose, closeApplication} from './processActions.js';
 import {TrayHost} from './trayHost.js';
-import {APP_ICONS_KEY, MONOCHROME_KEY, TRAY_APPS_PATH, TRAY_APPS_TYPE, TRAY_APPS_XML} from './trayIconSettings.js';
+import {
+    APP_ICONS_KEY, APP_ICON_VARIANTS_KEY, MONOCHROME_KEY, TRAY_APPS_PATH, TRAY_APPS_TYPE,
+    TRAY_APPS_XML, TRAY_ICON_STATES_TYPE,
+} from './trayIconSettings.js';
 import * as Interfaces from './vendor/interfaces.js';
 import {Logger} from './vendor/logger.js';
 import {SettingsManager} from './vendor/settingsManager.js';
 
 const PIN_KEY = 'pinned-apps';
+const ORDER_KEY = 'app-order';
 
 class BackgroundAppsController {
     constructor(extension, toggle) {
@@ -27,9 +31,12 @@ class BackgroundAppsController {
         this._appSystem = Shell.AppSystem.get_default();
         this._tracker = Shell.WindowTracker.get_default();
         this._refreshId = 0;
+        this._refreshApps = false;
         this._connections = [];
         this._entries = new Map();
+        this._pins = [];
         this._availableApps = new GLib.Variant(TRAY_APPS_TYPE, []);
+        this._iconStates = new GLib.Variant(TRAY_ICON_STATES_TYPE, {});
         this._busy = new Set();
         this._count = 0;
     }
@@ -44,10 +51,17 @@ class BackgroundAppsController {
             close: key => this._close(key),
             reportError: error => this._reportMenuError(error),
         };
-        this._menu = new BackgroundMenu(toggle, actions, t);
+        this._menu = new BackgroundMenu(toggle, {
+            ...actions,
+            reorder: keys => {
+                const saved = resolvePins(this._entries, this._settings.get_strv(ORDER_KEY));
+                return this._settings.set_strv(ORDER_KEY, mergeAppOrder(saved, keys));
+            },
+        }, t);
         this._panelPins = new PanelPins(t, actions);
         this._units = new DesktopUnits(this._appSystem, this._cancellable, () => this._queueRefresh());
-        this._tray = new TrayHost(extension, this._cancellable, () => this._queueRefresh());
+        this._tray = new TrayHost(extension, this._cancellable, () => this._queueRefresh(),
+            () => this._queueRefresh(true));
         this._appsObject = Gio.DBusExportedObject.wrapJSObject(TRAY_APPS_XML, this);
         this._appsObject.export(Gio.DBus.session, TRAY_APPS_PATH);
 
@@ -62,8 +76,10 @@ class BackgroundAppsController {
             this._units.trackWindows();
             this._queueRefresh();
         };
-        for (const key of [PIN_KEY, APP_ICONS_KEY, MONOCHROME_KEY])
-            this._connect(this._settings, `changed::${key}`, () => this._queueRefresh());
+        this._connect(this._settings, `changed::${PIN_KEY}`, () => this._queueRefresh());
+        this._connect(this._settings, `changed::${ORDER_KEY}`, () => this._queueRefresh());
+        for (const key of [APP_ICONS_KEY, APP_ICON_VARIANTS_KEY, MONOCHROME_KEY])
+            this._connect(this._settings, `changed::${key}`, () => this._queueRefresh(true));
         this._connect(this._appSystem, 'app-state-changed', windowsChanged);
         this._connect(this._appSystem, 'installed-changed', () => this._queueRefresh());
         this._connect(this._tracker, 'tracked-windows-changed', windowsChanged);
@@ -82,14 +98,24 @@ class BackgroundAppsController {
         this._connections.push([object, object.connect(signal, callback)]);
     }
 
-    _queueRefresh() {
-        if (this._cancellable.is_cancelled() || this._refreshId)
+    _queueRefresh(iconsOnly = false) {
+        if (this._cancellable.is_cancelled())
+            return;
+
+        this._refreshApps ||= !iconsOnly;
+        if (this._refreshId)
             return;
 
         this._refreshId = GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
             this._refreshId = 0;
-            if (!this._cancellable.is_cancelled())
-                this._sync();
+            const refreshApps = this._refreshApps;
+            this._refreshApps = false;
+            if (!this._cancellable.is_cancelled()) {
+                if (refreshApps)
+                    this._sync();
+                else
+                    this._syncIcons();
+            }
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -102,14 +128,12 @@ class BackgroundAppsController {
             tray: this._tray, units: this._units, pins: savedPins,
             unknownName: this._extension.gettext('Application'),
         });
-        const pins = resolvePins(this._entries, savedPins);
+        const pins = this._pins = resolvePins(this._entries, savedPins);
         if (pins.length !== savedPins.length || pins.some((pin, i) => pin !== savedPins[i]))
             this._settings.set_strv(PIN_KEY, pins);
-        const apps = applyPinnedIconSettings(this._entries, pins,
-            this._settings.get_value(APP_ICONS_KEY).deep_unpack(), this._settings.get_boolean(MONOCHROME_KEY));
-        this._publishApps(apps.sort(([a], [b]) => a.localeCompare(b)));
-        this._count = this._menu.update(this._entries, pins, this._busy, this._tray.conflict);
-        this._panelPins.update(this._entries, pins);
+        const order = resolvePins(this._entries, this._settings.get_strv(ORDER_KEY));
+        this._count = this._menu.update(this._entries, pins, this._busy, this._tray.conflict, order);
+        this._syncIcons();
 
         this._toggle.title = this._count
             ? this._extension.ngettext('%d Background App', '%d Background Apps', this._count)
@@ -122,11 +146,29 @@ class BackgroundAppsController {
         return this._availableApps.deep_unpack();
     }
 
+    get IconStates() {
+        return this._iconStates.deep_unpack();
+    }
+
+    _syncIcons() {
+        const apps = applyPinnedIconSettings(this._entries, this._pins,
+            this._settings.get_value(APP_ICONS_KEY).deep_unpack(), this._settings.get_boolean(MONOCHROME_KEY),
+            this._settings.get_value(APP_ICON_VARIANTS_KEY).deep_unpack());
+        this._publishApps(apps.sort(([a], [b]) => a.localeCompare(b)));
+        this._panelPins.update(this._entries, this._pins);
+    }
+
     _publishApps(apps) {
-        const list = new GLib.Variant(TRAY_APPS_TYPE, apps);
+        const list = new GLib.Variant(TRAY_APPS_TYPE, apps.map(([key, name]) => [key, name]));
+        const states = new GLib.Variant(TRAY_ICON_STATES_TYPE,
+            Object.fromEntries(apps.filter(([, , state]) => state).map(([key, , state]) => [key, state])));
         if (!list.equal(this._availableApps)) {
             this._availableApps = list;
             this._appsObject.emit_property_changed('Applications', list);
+        }
+        if (!states.equal(this._iconStates)) {
+            this._iconStates = states;
+            this._appsObject.emit_property_changed('IconStates', states);
         }
     }
 

@@ -11,13 +11,14 @@ import {processExecutable, processIdentity} from './processActions.js';
 import {wineTrayPrograms} from './wineApps.js';
 
 export class TrayHost {
-    constructor(extension, cancellable, onChanged) {
+    constructor(extension, cancellable, onChanged, onIconChanged) {
         this.indicators = new Map();
         this.legacy = new Map();
         this.conflict = false;
         this._extension = extension;
         this._cancellable = cancellable;
         this._onChanged = onChanged;
+        this._onIconChanged = onIconChanged;
         this._watcher = null;
         this._tray = null;
         this._destroyed = false;
@@ -80,6 +81,8 @@ export class TrayHost {
             indicator.connect(signal, refreshOwner);
         for (const signal of ['accessible-name', 'actions', 'menu'])
             indicator.connect(signal, () => this._onChanged());
+        for (const signal of ['icon', 'overlay-icon'])
+            indicator.connect(signal, () => this._onIconChanged());
         indicator.connect('status', () => {
             if (indicator.status === SNIStatus.PASSIVE)
                 indicator.checkAlive().catch(logError);

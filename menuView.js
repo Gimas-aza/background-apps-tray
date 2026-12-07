@@ -209,6 +209,13 @@ const ApplicationRow = GObject.registerClass({
             ? this._t('Quitting application…') : this._t('Quit application');
         setButtonEnabled(this._closeButton, canClose(entry) && !busy);
     }
+
+    hasControlAt(x, y) {
+        return [this.menuButton, this._pinButton, this._closeButton].some(button => {
+            const [ok, localX, localY] = button.transform_stage_point(x, y);
+            return ok && localX >= 0 && localX < button.width && localY >= 0 && localY < button.height;
+        });
+    }
 });
 
 class ScrollSection extends PopupMenu.PopupMenuSection {
@@ -488,7 +495,7 @@ function addDBusMenu(parent, source, isOpen, t) {
         if (!client.isReady || attached)
             return;
         attached = true;
-        client.attachToMenu(section);
+        client.attachToMenu(section, {scrollInParent: parent instanceof ScrollSection});
         if (isOpen())
             section.open();
     };
@@ -548,6 +555,7 @@ export class BackgroundMenu {
         this._section = toggle._appsSection;
         this._list = new ScrollSection();
         this._rows = new Map();
+        this._drag = null;
         this._details = null;
         this._settingsAction = toggle.menu._settingsActions['gnome-applications-panel.desktop'];
         const items = toggle.menu._getMenuItems();
@@ -556,18 +564,32 @@ export class BackgroundMenu {
             ? separator : null;
         this._section.removeAll();
         this._section.addMenuItem(this._list);
+        this._list.actor.connect('notify::mapped', actor => {
+            if (!actor.mapped)
+                this._finishDrag(false);
+        });
         this._openId = toggle.menu.connect('open-state-changed', (_menu, open) => {
-            if (!open)
+            if (!open) {
+                this._finishDrag(false);
                 this._showList();
+            }
         });
     }
 
-    update(entries, pins, busy, conflict) {
+    update(entries, pins, busy, conflict, order) {
+        const positions = new Map(order.map((key, index) => [key, index]));
         const listed = [...entries.values()].filter(entry => entry.inBackground)
-            .sort((a, b) => a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+            .sort((a, b) => (positions.get(a.key) ?? order.length) -
+                (positions.get(b.key) ?? order.length) ||
+                a.name.localeCompare(b.name) || a.key.localeCompare(b.key));
+        if (this._drag?.grab && (listed.length !== this._drag.keys.length ||
+            listed.some((entry, index) => entry.key !== this._drag.keys[index])))
+            this._finishDrag(false);
         const wanted = new Set(listed.map(entry => entry.key));
         for (const [key, row] of this._rows) {
             if (!wanted.has(key)) {
+                if (row === this._drag?.row)
+                    this._finishDrag(false);
                 row.destroy();
                 this._rows.delete(key);
             }
@@ -581,12 +603,14 @@ export class BackgroundMenu {
                     ...this._actions,
                     menu: (app, event, button) => this._openTrayMenu(app, event, button),
                 }, this._t);
+                row.connect('captured-event', (_row, event) => this._dragEvent(row, event));
                 this._list.addMenuItem(row);
                 this._rows.set(entry.key, row);
             } else {
                 row.update(entry, isPinned.has(entry.key), busy.has(entry.key));
             }
-            this._list.box.set_child_at_index(row, index);
+            if (!this._drag?.grab && this._list.box.get_child_at_index(index) !== row)
+                this._list.box.set_child_at_index(row, index);
         });
 
         if (this._details) {
@@ -608,6 +632,128 @@ export class BackgroundMenu {
 
         this._toggle._listTitle.visible = listed.length > 0 && !this._details;
         return listed.length;
+    }
+
+    _appRows() {
+        return this._list.box.get_children().filter(row => row instanceof ApplicationRow);
+    }
+
+    _dragEvent(row, event) {
+        const type = event.type();
+        const drag = this._drag;
+        if (type === Clutter.EventType.BUTTON_PRESS && event.get_button() === 1 && !drag &&
+            this._rows.size > 1) {
+            const [x, y] = event.get_coords();
+            if (!row.hasControlAt(x, y))
+                this._drag = {row, x, y};
+        }
+        if (drag?.row !== row)
+            return Clutter.EVENT_PROPAGATE;
+        if (drag.grab && type === Clutter.EventType.KEY_PRESS && event.get_key_symbol() === Clutter.KEY_Escape) {
+            this._finishDrag(false);
+            return Clutter.EVENT_STOP;
+        }
+        if (type === Clutter.EventType.BUTTON_RELEASE && event.get_button() === 1) {
+            this._finishDrag(true);
+            return drag.grab ? Clutter.EVENT_STOP : Clutter.EVENT_PROPAGATE;
+        }
+        if (drag.grab &&
+            (type === Clutter.EventType.BUTTON_PRESS || type === Clutter.EventType.BUTTON_RELEASE))
+            return Clutter.EVENT_STOP;
+        if (type !== Clutter.EventType.MOTION)
+            return Clutter.EVENT_PROPAGATE;
+        if (!(event.get_state() & Clutter.ModifierType.BUTTON1_MASK)) {
+            this._finishDrag(false);
+            return Clutter.EVENT_PROPAGATE;
+        }
+
+        const [x, y] = event.get_coords();
+        if (!drag.grab) {
+            const threshold = St.Settings.get().drag_threshold;
+            if (Math.max(Math.abs(x - drag.x), Math.abs(y - drag.y)) < threshold)
+                return Clutter.EVENT_PROPAGATE;
+            const grab = global.stage.grab(row);
+            if (!(grab.get_seat_state() & Clutter.GrabState.POINTER)) {
+                grab.dismiss();
+                this._finishDrag(false);
+                return Clutter.EVENT_PROPAGATE;
+            }
+            drag.grab = grab;
+            row._openButton.fake_release();
+            const rows = this._appRows();
+            drag.index = rows.indexOf(row);
+            drag.keys = rows.map(item => item._entry.key);
+            drag.offset = drag.y - row.get_transformed_position()[1];
+            drag.actor = new St.Bin({
+                style_class: 'popup-menu-item background-apps-tray-drag-row',
+                child: new Clutter.Clone({source: row, x_expand: true, y_expand: true}),
+            });
+            // Keep the theme's selection background without capturing pointer input.
+            drag.actor.remove_style_pseudo_class('insensitive');
+            drag.actor.add_style_pseudo_class('selected');
+            Main.uiGroup.add_child(drag.actor);
+            row.opacity = 0;
+            drag.scrollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
+                this._moveDrag(true);
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
+        drag.pointerY = y;
+        this._moveDrag(false);
+        return Clutter.EVENT_STOP;
+    }
+
+    _moveDrag(scroll) {
+        const {row, actor, offset, pointerY} = this._drag;
+        const view = this._list.actor;
+        const [, viewTop] = view.get_transformed_position();
+        const [, viewHeight] = view.get_transformed_size();
+        const viewBottom = viewTop + viewHeight;
+        if (scroll) {
+            const adjustment = view.vadjustment ?? view.vscroll.adjustment;
+            const edge = 20;
+            const speed = Math.max(0, Math.min(edge, pointerY - viewBottom + edge)) -
+                Math.max(0, Math.min(edge, viewTop + edge - pointerY));
+            const value = Math.max(adjustment.lower,
+                Math.min(adjustment.upper - adjustment.page_size, adjustment.value + speed));
+            if (value !== adjustment.value)
+                adjustment.value = value;
+        }
+
+        const rows = this._appRows();
+        const [, firstY] = rows[0].get_transformed_position();
+        const last = rows.at(-1);
+        const bottom = Math.min(viewBottom, last.get_transformed_position()[1] + last.get_transformed_size()[1]);
+        const top = Math.max(viewTop, firstY);
+        const [x] = row.get_transformed_position();
+        const [width, height] = row.get_transformed_size();
+        const desiredY = pointerY - offset;
+        const y = Math.max(top, Math.min(bottom - height, desiredY));
+        actor.set_position(x, y);
+        actor.set_size(width, height);
+        actor.set_clip(0, 0, width, Math.max(0, Math.min(height, bottom - y)));
+
+        const center = Math.max(top, Math.min(bottom, desiredY + height / 2));
+        const index = rows.filter(item => item !== row &&
+            center > item.get_transformed_position()[1] + item.get_transformed_size()[1] / 2).length;
+        if (rows[index] !== row)
+            this._list.box.set_child_at_index(row, index);
+    }
+
+    _finishDrag(save) {
+        const drag = this._drag;
+        this._drag = null;
+        if (!drag?.grab)
+            return;
+
+        GLib.source_remove(drag.scrollId);
+        drag.actor.destroy();
+        drag.row.opacity = 255;
+        drag.grab.dismiss();
+        const rows = this._appRows();
+        if (rows[drag.index] !== drag.row &&
+            (!save || !this._actions.reorder(rows.map(row => row._entry.key))))
+            this._list.box.set_child_at_index(drag.row, drag.index);
     }
 
     _openTrayMenu(entry, event, sourceButton) {
@@ -671,6 +817,7 @@ export class BackgroundMenu {
     }
 
     destroy() {
+        this._finishDrag(false);
         this._toggle.menu.disconnect(this._openId);
         this._showList();
         this._list.destroy();
@@ -718,6 +865,7 @@ export class PanelPins {
         const menus = trayMenus(entry);
         const hasPopup = menus.length > 1 || menus.some(menu => !isExternalMenu(menu));
         const button = new PanelMenu.Button(0.5, entry.name, !hasPopup);
+        button.add_style_class_name('background-apps-tray-panel-pin');
         const icon = createPanelIcon(entry);
         button.add_child(icon);
 
